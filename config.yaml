@@ -1,54 +1,37 @@
 # config.yaml
 
-# Configuration version (for schema validation)
 version: 1.0
 
-# Device selection
 device: cpu
 
-# Synthetic dataset configuration (replace with real data)
+seed: 0
+
 data:
-  train_size: 1024
-  val_size:   256
-  input_shape: [1, 28, 28]
-  num_classes: 10
+  prime: 113
+  train_frac: 0.3
 
-# Model specification
 model:
-  params:
-    hidden_dim: 128
+  d_model: 128
+  n_heads: 4
+  mlp_hidden: 512
+  seq_len: 3
 
-# Loss function
-loss:
-  type: "CrossEntropyLoss"
-  params: {}
-
-# Optimizer settings
 optimizer:
-  type: Adam
-  params:
-    lr: 0.001
-    weight_decay: 0.0
+  lr: 0.001
+  weight_decay: 1.0
 
-# Learning-rate scheduler (optional)
-scheduler:
-  type: StepLR
-  params:
-    step_size: 10
-    gamma: 0.5
-
-# Training parameters
 training:
-  epochs: 5
-  batch_size: 32
-  num_workers: 0
-  resume: false
-  early_stopping_patience: 5
+  epochs: 40000
+  log_interval: 100
+  measure_interval: 100
+  save_interval: 5000
 
-# Logging & checkpointing
+analysis:
+  key_frequencies: [14, 35, 41, 42, 52]
+
 logging:
   log_dir: ./var/logs
   checkpoint_dir: ./var/checkpoints
-  checkpoint_save_interval: 1
+  metrics_dir: ./var/metrics
+  figures_dir: ./figures
   level: INFO
-  log_interval: 10

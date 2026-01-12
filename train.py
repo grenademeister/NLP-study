@@ -1,203 +1,299 @@
+from __future__ import annotations
+
 import argparse
-import yaml
-import os
+import csv
 import logging
+import os
+import random
 from datetime import datetime
 
 import torch
-from torch.utils.data import DataLoader
-from torch import nn, optim
+import torch.nn.functional as F
+import yaml
 
-from dataset import SyntheticDataset
-from model import SimpleMLP
-from callback import EarlyStopping, CheckpointResume, ModelCheckpoint
+from dataset import ModularAdditionData
+from model import ModularAdditionTransformer
 
 
-# === Core Trainer ===
-class Trainer:
-    def __init__(self, config: dict):
-        self.config = config
-        self.device = torch.device(
-            config.get("device", "cpu") if torch.cuda.is_available() else "cpu"
+def set_seed(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def setup_logging(log_dir: str, level: str) -> logging.Logger:
+    os.makedirs(log_dir, exist_ok=True)
+    fname = datetime.now().strftime("run_%Y%m%d_%H%M%S.log")
+    path = os.path.join(log_dir, fname)
+    logger = logging.getLogger(f"grokking-{fname}")
+    logger.setLevel(getattr(logging, level.upper()))
+    fh = logging.FileHandler(path)
+    fh.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+    logger.addHandler(fh)
+    ch = logging.StreamHandler()
+    ch.setLevel(logging.INFO)
+    ch.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
+    logger.addHandler(ch)
+    return logger
+
+
+def accuracy(logits: torch.Tensor, labels: torch.Tensor) -> float:
+    preds = logits.argmax(dim=1)
+    return (preds == labels).float().mean().item()
+
+
+def gini_coefficient(values: torch.Tensor) -> float:
+    values = values.flatten().abs()
+    if values.numel() == 0:
+        return 0.0
+    total = values.sum()
+    if total == 0:
+        return 0.0
+    sorted_vals, _ = torch.sort(values)
+    n = sorted_vals.numel()
+    idx = torch.arange(1, n + 1, device=values.device, dtype=values.dtype)
+    return (2.0 * (idx * sorted_vals).sum() / (n * total) - (n + 1) / n).item()
+
+
+def fourier_component_norms(matrix: torch.Tensor) -> torch.Tensor:
+    fft = torch.fft.fft(matrix, dim=0)
+    return torch.sqrt((fft.abs() ** 2).sum(dim=1))
+
+
+def compute_logits_grid(
+    model: ModularAdditionTransformer,
+    data: ModularAdditionData,
+    device: torch.device,
+) -> torch.Tensor:
+    model.eval()
+    tokens, _ = data.full_tensors(device)
+    with torch.no_grad():
+        logits, _ = model(tokens)
+    prime = data.prime
+    return logits.view(prime, prime, prime)
+
+
+def ablate_frequencies(
+    logits_grid: torch.Tensor, keep: bool, key_freqs: list[int]
+) -> torch.Tensor:
+    prime = logits_grid.shape[0]
+    fft = torch.fft.fft2(logits_grid, dim=(0, 1))
+    mask = torch.zeros((prime, prime), dtype=torch.bool, device=logits_grid.device)
+    mask[0, 0] = True
+    for k in key_freqs:
+        mask[k, k] = True
+        mask[prime - k, prime - k] = True
+    if keep:
+        fft = fft * mask[..., None]
+    else:
+        fft = fft * (~mask[..., None])
+    logits = torch.fft.ifft2(fft, dim=(0, 1)).real
+    return logits
+
+
+def compute_progress_measures(
+    model: ModularAdditionTransformer,
+    data: ModularAdditionData,
+    device: torch.device,
+    key_freqs: list[int],
+    train_pairs: torch.Tensor,
+) -> dict:
+    logits_grid = compute_logits_grid(model, data, device)
+    train_a = train_pairs[:, 0].to(device)
+    train_b = train_pairs[:, 1].to(device)
+    train_labels = (train_a + train_b) % data.prime
+
+    restricted_logits = ablate_frequencies(logits_grid, keep=True, key_freqs=key_freqs)
+    excluded_logits = ablate_frequencies(logits_grid, keep=False, key_freqs=key_freqs)
+
+    restricted_train = restricted_logits[train_a, train_b]
+    excluded_train = excluded_logits[train_a, train_b]
+
+    restricted_loss = F.cross_entropy(restricted_train, train_labels).item()
+    excluded_loss = F.cross_entropy(excluded_train, train_labels).item()
+
+    emb_weights = model.token_embed.weight[: data.prime]
+    we_norms = fourier_component_norms(emb_weights)
+
+    w_u = model.unembed.weight
+    w_out = model.block.mlp_out.weight
+    wl = w_u @ w_out
+    wl_norms = fourier_component_norms(wl)
+
+    gini_we = gini_coefficient(we_norms[1:])
+    gini_wl = gini_coefficient(wl_norms[1:])
+
+    weight_l2 = 0.0
+    for param in model.parameters():
+        weight_l2 += (param.detach() ** 2).sum().item()
+
+    return {
+        "restricted_loss": restricted_loss,
+        "excluded_loss": excluded_loss,
+        "gini_we": gini_we,
+        "gini_wl": gini_wl,
+        "weight_l2": weight_l2,
+    }
+
+
+def ensure_dirs(cfg: dict) -> None:
+    for key in ("log_dir", "checkpoint_dir", "metrics_dir", "figures_dir"):
+        os.makedirs(cfg[key], exist_ok=True)
+
+
+def train_once(config: dict, seed: int) -> None:
+    set_seed(seed)
+    device = torch.device(
+        config.get("device", "cpu") if torch.cuda.is_available() else "cpu"
+    )
+    log_cfg = config["logging"]
+    ensure_dirs(log_cfg)
+    logger = setup_logging(log_cfg["log_dir"], log_cfg["level"])
+    logger.info("Starting training with seed=%d", seed)
+
+    data_cfg = config["data"]
+    data = ModularAdditionData(
+        prime=data_cfg["prime"], train_frac=data_cfg["train_frac"], seed=seed
+    )
+    train_tokens, train_labels = data.train_tensors(device)
+    test_tokens, test_labels = data.test_tensors(device)
+    train_pairs = data.train_pairs()
+
+    model_cfg = config["model"]
+    model = ModularAdditionTransformer(
+        prime=data_cfg["prime"],
+        d_model=model_cfg["d_model"],
+        n_heads=model_cfg["n_heads"],
+        mlp_hidden=model_cfg["mlp_hidden"],
+        seq_len=model_cfg.get("seq_len", 3),
+    ).to(device)
+
+    opt_cfg = config["optimizer"]
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=opt_cfg["lr"], weight_decay=opt_cfg["weight_decay"]
+    )
+
+    epochs = config["training"]["epochs"]
+    log_interval = config["training"]["log_interval"]
+    measure_interval = config["training"]["measure_interval"]
+    save_interval = config["training"]["save_interval"]
+    key_freqs = config["analysis"]["key_frequencies"]
+
+    metrics_path = os.path.join(
+        log_cfg["metrics_dir"], f"seed_{seed}_metrics.csv"
+    )
+    measures_path = os.path.join(
+        log_cfg["metrics_dir"], f"seed_{seed}_measures.csv"
+    )
+
+    with open(metrics_path, "w", newline="") as metrics_file, open(
+        measures_path, "w", newline=""
+    ) as measures_file:
+        metrics_writer = csv.writer(metrics_file)
+        measures_writer = csv.writer(measures_file)
+        metrics_writer.writerow(
+            ["epoch", "train_loss", "train_acc", "test_loss", "test_acc"]
         )
-        self.logger = self._setup_logging()
-        self.start_epoch = 1
-        self.stop_training = False
-        self._log_hyperparameters()
-        self._load_data()
-        self._build_model()
-        self._setup_loss()
-        self._setup_optimizer()
-        self._setup_scheduler()
-        self.callbacks = []
-
-    def _setup_logging(self):
-        log_cfg = self.config["logging"]
-        os.makedirs(log_cfg["log_dir"], exist_ok=True)
-        fname = datetime.now().strftime("run_%Y%m%d_%H%M%S.log")
-        path = os.path.join(log_cfg["log_dir"], fname)
-
-        logger = logging.getLogger("UniversalTrainer")
-        logger.setLevel(getattr(logging, log_cfg["level"].upper()))
-        # File handler
-        fh = logging.FileHandler(path)
-        fh.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
-        logger.addHandler(fh)
-        # Console handler
-        ch = logging.StreamHandler()
-        ch.setLevel(logging.INFO)
-        ch.setFormatter(logging.Formatter("%(asctime)s | %(levelname)s | %(message)s"))
-        logger.addHandler(ch)
-        logger.info("Logging initialized.")
-        return logger
-
-    def _log_hyperparameters(self):
-        self.logger.info("=== Configuration ===")
-        for section, values in self.config.items():
-            if isinstance(values, dict):
-                self.logger.info(f"[{section}]")
-                for k, v in values.items():
-                    self.logger.info(f"  {k}: {v}")
-            else:
-                self.logger.info(f"{section}: {values}")
-
-    def _load_data(self):
-        data_cfg = self.config["data"]
-        train_ds = SyntheticDataset(
-            size=data_cfg["train_size"],
-            input_shape=data_cfg["input_shape"],
-            num_classes=data_cfg["num_classes"],
+        measures_writer.writerow(
+            [
+                "epoch",
+                "restricted_loss",
+                "excluded_loss",
+                "gini_we",
+                "gini_wl",
+                "weight_l2",
+            ]
         )
-        val_ds = SyntheticDataset(
-            size=data_cfg["val_size"],
-            input_shape=data_cfg["input_shape"],
-            num_classes=data_cfg["num_classes"],
-        )
-        t_cfg = self.config["training"]
-        self.train_loader = DataLoader(
-            train_ds,
-            batch_size=t_cfg["batch_size"],
-            shuffle=True,
-            num_workers=t_cfg["num_workers"],
-        )
-        self.val_loader = DataLoader(
-            val_ds,
-            batch_size=t_cfg["batch_size"],
-            shuffle=False,
-            num_workers=t_cfg["num_workers"],
-        )
-        self.logger.info("Data loaders ready.")
 
-    def _build_model(self):
-        model_cfg = self.config.get("model", {})
-        self.model = SimpleMLP(
-            input_shape=self.config["data"]["input_shape"],
-            num_classes=self.config["data"]["num_classes"],
-            **model_cfg.get("params", {}),
-        ).to(self.device)
-        self.logger.info(f"Model initialized on {self.device}.")
+        for epoch in range(1, epochs + 1):
+            model.train()
+            optimizer.zero_grad()
+            train_logits, _ = model(train_tokens)
+            train_loss = F.cross_entropy(train_logits, train_labels)
+            train_loss.backward()
+            optimizer.step()
 
-    def _setup_loss(self):
-        loss_cfg = self.config.get(
-            "loss", {"type": "CrossEntropyLoss", "params": {}}
-        )
-        if hasattr(nn, loss_cfg["type"]):
-            self.criterion = getattr(nn, loss_cfg["type"])(**loss_cfg.get("params", {}))
-        elif hasattr(nn.functional, loss_cfg["type"].lower()):
-            self.criterion = getattr(nn.functional, loss_cfg["type"].lower())
-            self.loss_params = loss_cfg.get("params", {})
-        else:
-            raise ValueError(f"Unknown loss function: {loss_cfg['type']}")
-        self.logger.info(f"Loss function ({loss_cfg['type']}) ready.")
+            model.eval()
+            with torch.no_grad():
+                test_logits, _ = model(test_tokens)
+                test_loss = F.cross_entropy(test_logits, test_labels)
+            train_acc = accuracy(train_logits, train_labels)
+            test_acc = accuracy(test_logits, test_labels)
 
-    def _setup_optimizer(self):
-        opt_cfg = self.config["optimizer"]
-        self.optimizer = optim.__dict__[opt_cfg["type"]](
-            self.model.parameters(), **opt_cfg["params"]
-        )
-        self.logger.info(f"Optimizer ({opt_cfg['type']}) ready.")
-
-    def _setup_scheduler(self):
-        sch_cfg = self.config.get("scheduler")
-        if sch_cfg:
-            self.scheduler = optim.lr_scheduler.__dict__[sch_cfg["type"]](
-                self.optimizer, **sch_cfg["params"]
+            metrics_writer.writerow(
+                [
+                    epoch,
+                    f"{train_loss.item():.8f}",
+                    f"{train_acc:.6f}",
+                    f"{test_loss.item():.8f}",
+                    f"{test_acc:.6f}",
+                ]
             )
-            self.logger.info(f"Scheduler ({sch_cfg['type']}) ready.")
-        else:
-            self.scheduler = None
 
-    def train_epoch(self, epoch: int) -> float:
-        self.model.train()
-        running_loss = 0.0
-        correct = 0
-        total = 0
-        for i, (x, y) in enumerate(self.train_loader, 1):
-            x, y = x.to(self.device), y.to(self.device)
-
-            self.optimizer.zero_grad()
-            preds = self.model(x)
-
-            # Compute loss using configured criterion
-            if hasattr(self.criterion, "__call__") and not isinstance(
-                self.criterion, type
-            ):
-                # For nn.Module losses (e.g., nn.CrossEntropyLoss)
-                loss = self.criterion(preds, y)
-            else:
-                # For functional losses (e.g., F.binary_cross_entropy)
-                loss = self.criterion(preds, y, **getattr(self, "loss_params", {}))
-
-            loss.backward()
-            self.optimizer.step()
-            running_loss += loss.item()
-
-            if preds.ndim > 1:
-                pred_labels = preds.argmax(dim=1)
-                correct += (pred_labels == y).sum().item()
-                total += y.numel()
-
-            if i % self.config["logging"]["log_interval"] == 0:
-                self.logger.info(
-                    f"Epoch {epoch} [{i}/{len(self.train_loader)}] Loss: {loss.item():.4f}"
+            if epoch % measure_interval == 0 or epoch == 1:
+                measures = compute_progress_measures(
+                    model, data, device, key_freqs, train_pairs
                 )
-        avg_loss = running_loss / len(self.train_loader)
-        acc = (correct / total) if total > 0 else 0.0
-        return avg_loss, acc
+                measures_writer.writerow(
+                    [
+                        epoch,
+                        f"{measures['restricted_loss']:.8f}",
+                        f"{measures['excluded_loss']:.8f}",
+                        f"{measures['gini_we']:.6f}",
+                        f"{measures['gini_wl']:.6f}",
+                        f"{measures['weight_l2']:.6f}",
+                    ]
+                )
 
-    def validate(self, epoch: int) -> float:
-        self.model.eval()
-        total_loss = 0.0
-        correct = 0
-        total = 0
-        with torch.no_grad():
-            for x, y in self.val_loader:
-                x, y = x.to(self.device), y.to(self.device)
+            if epoch % log_interval == 0 or epoch == 1:
+                logger.info(
+                    "Epoch %d | train loss %.6f acc %.4f | test loss %.6f acc %.4f",
+                    epoch,
+                    train_loss.item(),
+                    train_acc,
+                    test_loss.item(),
+                    test_acc,
+                )
 
-                preds = self.model(x)
+            if epoch % save_interval == 0 or epoch == epochs:
+                ckpt_path = os.path.join(
+                    log_cfg["checkpoint_dir"], f"seed_{seed}_epoch_{epoch}.pt"
+                )
+                torch.save(
+                    {
+                        "epoch": epoch,
+                        "model_state": model.state_dict(),
+                        "optimizer_state": optimizer.state_dict(),
+                        "config": config,
+                        "seed": seed,
+                    },
+                    ckpt_path,
+                )
 
-                # Compute loss
-                if hasattr(self.criterion, "__call__") and not isinstance(
-                    self.criterion, type
-                ):
-                    # For nn.Module losses
-                    loss = self.criterion(preds, y)
-                else:
-                    # For functional losses
-                    loss = self.criterion(preds, y, **getattr(self, "loss_params", {}))
+    logger.info("Training complete.")
 
-                total_loss += loss.item()
-                if preds.ndim > 1:
-                    pred_labels = preds.argmax(dim=1)
-                    correct += (pred_labels == y).sum().item()
-                    total += y.numel()
 
-        avg = total_loss / len(self.val_loader)
-        acc = (correct / total) if total > 0 else 0.0
-        self.logger.info(
-            f"Epoch {epoch} Validation Loss: {avg:.4f} | Val Acc: {acc:.4f}"
-        )
-        return avg, acc
+def load_config(path: str) -> dict:
+    with open(path, "r") as handle:
+        return yaml.safe_load(handle)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train modular addition transformer.")
+    parser.add_argument("-c", "--config", default="config.yaml")
+    parser.add_argument("--seed", type=int, default=None)
+    args = parser.parse_args()
+
+    config = load_config(args.config)
+    seeds = config.get("seeds", [config.get("seed", 0)])
+    if args.seed is not None:
+        seeds = [args.seed]
+    for seed in seeds:
+        train_once(config, seed)
+
+
+if __name__ == "__main__":
+    main()
 
     def run(self):
         # Attach callbacks

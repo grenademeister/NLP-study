@@ -1,7 +1,9 @@
 # Minimal Neural Network Pipeline Template
 
-This repository provides a bare-bones PyTorch training pipeline with a synthetic
-dataset and a simple MLP. Replace the dataset and model with your own code.
+This repository reproduces the mainline modular addition experiment from
+"Progress Measures for Grokking via Mechanistic Interpretability" (ICLR 2023).
+It includes a 1-layer transformer, full-batch training, and scripts to generate
+the main paper figures.
 
 ## Requirements
 
@@ -23,10 +25,11 @@ callback.py   # Generic callbacks (early stopping, checkpointing)
 ```bash
 uv sync
 python train.py -c config.yaml
+python figures.py -c config.yaml
 ```
 
-## Replace with Real Code
+## Outputs
 
-- Swap `SyntheticDataset` in `dataset.py` with your real dataset.
-- Replace `SimpleMLP` in `model.py` with your model.
-- Update `config.yaml` for data, model parameters, and training settings.
+- Training logs and checkpoints: `var/logs`, `var/checkpoints`
+- Metrics: `var/metrics`
+- Figures: `figures/figure2.png` through `figures/figure7.png`
